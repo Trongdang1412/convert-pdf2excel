@@ -12,4 +12,4 @@ USER app
 
 EXPOSE 8000
 # init-db: tạo bảng + admin đầu tiên (chạy 1 lần trước khi các worker khởi động)
-CMD ["sh", "-c", "flask --app app init-db && exec gunicorn app:app -b 0.0.0.0:8000 -w ${WORKERS:-3} --timeout 300 --access-logfile -"]
+CMD ["sh", "-c", "flask --app app init-db && exec gunicorn app:app -b 0.0.0.0:${PORT:-8000} -w ${WORKERS:-3} --timeout 300 --access-logfile -"]

@@ -3,22 +3,39 @@
 Web app (Flask) chuyển hóa đơn GTGT điện tử dạng PDF thành file Excel.
 Tài khoản đăng nhập và lịch sử chuyển đổi lưu trong PostgreSQL (hoặc SQLite khi chạy thử).
 
-## Deploy lên server (Docker Compose — khuyên dùng)
+## Deploy lên VM (Docker + PostgreSQL có sẵn trên VM)
 
-Server cần Docker + Docker Compose.
+### 1. Tạo database trên Postgres của VM (làm 1 lần)
 
 ```bash
-git clone <repo> pdf2excel && cd pdf2excel     # hoặc scp/rsync thư mục lên server
-cp .env.example .env
-nano .env        # đổi SECRET_KEY, POSTGRES_PASSWORD, ADMIN_PASSWORD
-docker compose up -d --build
+sudo -u postgres psql -c "CREATE USER pdf2excel WITH PASSWORD 'mat-khau-db';"
+sudo -u postgres psql -c "CREATE DATABASE pdf2excel OWNER pdf2excel;"
 ```
 
-Mở `http://<ip-server>:8000`, đăng nhập bằng `ADMIN_USERNAME` / `ADMIN_PASSWORD` trong `.env`.
+Postgres chỉ cần nghe ở `127.0.0.1:5432` (mặc định) — container dùng `network_mode: host` nên kết nối thẳng qua localhost.
 
-Compose chạy 2 container:
-- `db`: PostgreSQL 16, dữ liệu trong volume `pgdata` (không mất khi rebuild).
-- `web`: gunicorn 3 worker, cổng 8000. Lúc khởi động tự tạo bảng + tài khoản admin đầu tiên.
+### 2. Lấy source code về VM
+
+Repo public — không cần mật khẩu:
+
+```bash
+curl -L https://github.com/Trongdang1412/convert-pdf2excel/archive/refs/heads/main.tar.gz | tar xz
+mv convert-pdf2excel-main convert-pdf2excel && cd convert-pdf2excel
+```
+
+(hoặc `git clone https://github.com/Trongdang1412/convert-pdf2excel.git` nếu VM có git)
+
+### 3. Cấu hình và chạy
+
+```bash
+cp .env.example .env
+nano .env        # SECRET_KEY, DATABASE_URL (mật khẩu DB ở bước 1), ADMIN_PASSWORD
+docker compose up -d --build
+docker compose logs -f        # xem log, Ctrl+C để thoát
+```
+
+Mở `http://<ip-vm>:8000`, đăng nhập bằng `ADMIN_USERNAME` / `ADMIN_PASSWORD`.
+Lúc khởi động container tự tạo bảng và tài khoản admin đầu tiên. Nếu VM có firewall: `sudo ufw allow 8000/tcp`.
 
 ### Quản lý tài khoản
 
@@ -33,8 +50,9 @@ docker compose exec web flask --app app list-users
 ### Cập nhật code / sao lưu
 
 ```bash
-docker compose up -d --build                                         # sau khi kéo code mới
-docker compose exec db pg_dump -U pdf2excel pdf2excel > backup.sql   # backup
+# tải lại source như bước 2 (giữ nguyên file .env), rồi:
+docker compose up -d --build
+pg_dump -h 127.0.0.1 -U pdf2excel pdf2excel > backup_$(date +%F).sql
 ```
 
 ### HTTPS (tùy chọn)
@@ -83,4 +101,3 @@ Trường mới tự hiện thành checkbox trên dashboard.
 
 - Chỉ đọc được PDF có lớp chữ (hóa đơn điện tử). PDF scan/ảnh sẽ được ghi chú "cần OCR".
 - Hóa đơn có nhiều mức thuế suất: cột thuế suất ghi dạng `8%; 10%`, tiền thuế lấy dòng tổng tiền thuế.
-# convert-pdf2excel
