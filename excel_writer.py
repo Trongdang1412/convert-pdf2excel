@@ -38,6 +38,9 @@ def build_workbook(rows: list[dict], field_keys: list[str]) -> bytes:
             cell = ws.cell(r, col_idx)
             if f.kind == "number":
                 cell.number_format = "#,##0"
+            elif f.kind == "rate":
+                cell.number_format = "General"  # "0.##" sẽ hiện "8." trong Excel
+                cell.alignment = Alignment(horizontal="center")
             elif f.kind == "date":
                 cell.number_format = "DD/MM/YYYY"
                 cell.alignment = Alignment(horizontal="center")

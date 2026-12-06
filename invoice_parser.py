@@ -31,7 +31,7 @@ FIELDS: list[Field] = [
     Field("seller_name", "Đơn vị bán hàng"),
     Field("seller_tax_code", "MST"),
     Field("subtotal", "Tiền hàng", "number"),
-    Field("vat_rate", "Thuế suất GTGT"),
+    Field("vat_rate", "Thuế suất GTGT (%)", "rate"),
     Field("vat_amount", "Tiền thuế GTGT", "number"),
     Field("total", "Tổng cộng tiền thanh toán", "number"),
     # Các trường tùy chọn (không chọn sẵn)
@@ -134,8 +134,13 @@ def parse_text(text: str) -> dict:
     if not r["seller_name"]:
         # Nhiều mẫu in tên công ty ở dòng đầu, không có nhãn
         r["seller_name"] = _find(r"^((?:CÔNG TY|CHI NHÁNH|DOANH NGHIỆP)[^\n]+)$", seller_part, re.M)
+    # Ưu tiên MST nằm ngay sau nhãn "Đơn vị bán hàng" (vd chi nhánh -003), sau đó MST đầu tiên
+    seller_label = re.search(r"(?:Đơn vị bán(?: hàng)?|Tên người bán|Người bán(?: hàng)?)\s*(?:\([^)\n]*\))?\s*:",
+                             seller_part, re.I)
+    mst_pat = rf"Mã số thuế{_COLON}([\d \-]{{10,40}})"
     r["seller_tax_code"] = _clean_tax_code(
-        _find(rf"Mã số thuế{_COLON}([\d \-]{{10,40}})", seller_part)
+        (_find(mst_pat, seller_part[seller_label.end():]) if seller_label else None)
+        or _find(mst_pat, seller_part)
     )
 
     r["buyer_name"] = _find(rf"(?:Tên đơn vị|Đơn vị mua(?: hàng)?){_COLON}([^\n]+)", buyer_part)
@@ -172,7 +177,9 @@ def parse_text(text: str) -> dict:
         r["total"] = s + v
 
     # ---- Tách theo từng mức thuế suất
-    lines = _tax_lines_from_summary(t)
+    lines = _tax_lines_from_summary(t) or _tax_lines_from_columns(t)
+    if not lines:
+        lines = _tax_lines_from_items_rate_only(t, r["total"])
     if not lines:
         item_lines = _tax_lines_from_items(t)
         single_rate = _find(rf"Thuế suất(?: GTGT)?{_COLON}({_RATE})", t)
@@ -247,6 +254,80 @@ def _tax_lines_from_summary(t: str) -> list[dict]:
     return list(out.values())
 
 
+_RATE_HEAD = re.compile(rf"(?:Thuế suất(?: GTGT)?\s*(?P<rate>{_RATE})|(?P<kct>Không chịu thuế)|(?P<kk>Không kê khai[^\n]*?nộp thuế))",
+                        re.I)
+# Nhãn hàng trong bảng tổng hợp dạng cột -> trường
+_COL_ROWS = [
+    ("subtotal", re.compile(r"^\s*(?:Cộng tiền hàng|Tiền hàng|Thành tiền(?: trước thuế)?|Tổng tiền hàng)\b", re.I)),
+    ("vat_amount", re.compile(r"^\s*(?:VAT|Tiền thuế(?: GTGT)?|Thuế GTGT)\b", re.I)),
+    ("total", re.compile(r"^\s*(?:Tổng tiền(?: thanh toán)?|Cộng tiền thanh toán|Thành tiền sau thuế)\b", re.I)),
+]
+
+
+def _tax_lines_from_columns(t: str) -> list[dict]:
+    """Bảng tổng hợp dạng cột (VNPT...):
+        Thuế suất 8% Thuế suất 10%
+        Cộng tiền hàng : 1.814.400 168.000
+        VAT : 145.152 16.800
+        Tổng tiền : 1.959.552 184.800
+    """
+    lines = t.splitlines()
+    for i, line in enumerate(lines):
+        heads = list(_RATE_HEAD.finditer(line))
+        if not heads or _RATE_HEAD.sub("", line).strip(" :|\t"):
+            continue  # dòng tiêu đề chỉ được chứa các nhãn thuế suất
+        rates = [_norm_rate(h.group("rate")) if h.group("rate") else ("KCT" if h.group("kct") else "KKKNT")
+                 for h in heads]
+        cols = {key: None for key, _ in _COL_ROWS}
+        for nxt in lines[i + 1:i + 9]:
+            for key, pat in _COL_ROWS:
+                m = pat.match(nxt)
+                if m and cols[key] is None:
+                    nums = _numbers_only(nxt[m.end():].lstrip(" :\t").replace(" : ", " "))
+                    if nums and len(nums) == len(rates):
+                        cols[key] = nums
+                    break
+        if cols["subtotal"] is None:
+            continue
+        out = []
+        for j, rate in enumerate(rates):
+            sub = cols["subtotal"][j]
+            vat = cols["vat_amount"][j] if cols["vat_amount"] else (
+                round(sub * float(rate[:-1]) / 100) if rate.endswith("%") else 0)
+            tot = cols["total"][j] if cols["total"] else sub + vat
+            out.append({"vat_rate": rate, "subtotal": sub, "vat_amount": vat, "total": tot})
+        return out
+    return []
+
+
+_ITEM_ROW_RATE_ONLY = re.compile(rf"\s(?P<pre>{_NUM_TOKEN.pattern})\s+(?P<rate>{_RATE})\s*$", re.I)
+
+
+def _tax_lines_from_items_rate_only(t: str, invoice_total) -> list[dict]:
+    """Dòng hàng chỉ có '<thành tiền> <thuế suất>' (không có tiền thuế từng dòng).
+
+    Tự tính tiền thuế = thành tiền × thuế suất; chỉ dùng khi cộng lại khớp tổng hóa đơn.
+    """
+    if invoice_total is None:
+        return []
+    agg: dict[str, dict] = {}
+    for line in t.splitlines():
+        m = _ITEM_ROW_RATE_ONLY.search(line)
+        if m and (pre := parse_number(m.group("pre"))) is not None:
+            rate = _norm_rate(m.group("rate"))
+            agg.setdefault(rate, {"vat_rate": rate, "subtotal": 0})["subtotal"] += pre
+    if len(agg) < 2:
+        return []
+    out = []
+    for a in agg.values():
+        pct = float(a["vat_rate"][:-1]) if a["vat_rate"].endswith("%") else 0
+        vat = round(a["subtotal"] * pct / 100)
+        out.append({**a, "vat_amount": vat, "total": a["subtotal"] + vat})
+    if abs(sum(x["total"] for x in out) - invoice_total) > len(out):
+        return []
+    return out
+
+
 _ITEM_ROW = re.compile(rf"\s(?P<pre>{_NUM_TOKEN.pattern})\s+(?P<rate>{_RATE})\s+(?P<vat>{_NUM_TOKEN.pattern})"
                        rf"(?:\s+(?P<after>{_NUM_TOKEN.pattern}))?\s*$", re.I)
 
@@ -288,14 +369,27 @@ def expand_rows(inv: dict) -> list[dict]:
         row = dict(inv)
         if lines and lines[0].get("vat_rate"):
             row["vat_rate"] = lines[0]["vat_rate"]
+        row["vat_rate"] = rate_value(row.get("vat_rate"))
         return [row]
     rows = []
     for i, ln in enumerate(lines):
         row = dict(inv)
         row.update(ln)
+        row["vat_rate"] = rate_value(ln.get("vat_rate"))
         row["errors"] = inv.get("errors", []) if i == 0 else []
         rows.append(row)
     return rows
+
+
+def rate_value(rate):
+    """'8%' -> 8, '5.25%' -> 5.25; 'KCT', 'KKKNT' giữ nguyên dạng chữ."""
+    if not isinstance(rate, str) or not rate.endswith("%"):
+        return rate
+    try:
+        v = float(rate[:-1].replace(",", "."))
+    except ValueError:
+        return rate
+    return int(v) if v.is_integer() else v
 
 
 def _from_filename(name: str) -> dict:
