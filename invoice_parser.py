@@ -106,7 +106,8 @@ def parse_text(text: str) -> dict:
     r: dict = {}
 
     r["symbol"] = _find(rf"Ký{_SP}hiệu{_COLON}([A-Z0-9/]{{4,}})", t)
-    r["number"] = _find(rf"(?<![A-Za-zÀ-ỹ])Số{_SP}(?:hóa đơn|HĐ)?{_COLON}(\d{{1,10}})\b", t)
+    # Bắt buộc có dấu ":" để không nhầm "Số 13 đường ..." trong địa chỉ
+    r["number"] = _find(rf"(?<![A-Za-zÀ-ỹ])Số{_SP}(?:hóa đơn|HĐ)?{_SP}{_OPT_EN}{_SP}[:：]{_SP}(\d{{1,10}})\b", t)
 
     m = re.search(
         rf"Ngày{_SP}{_OPT_EN}{_SP}(\d{{1,2}}){_SP}tháng{_SP}{_OPT_EN}{_SP}(\d{{1,2}})"
@@ -134,33 +135,32 @@ def parse_text(text: str) -> dict:
         # Nhiều mẫu in tên công ty ở dòng đầu, không có nhãn
         r["seller_name"] = _find(r"^((?:CÔNG TY|CHI NHÁNH|DOANH NGHIỆP)[^\n]+)$", seller_part, re.M)
     r["seller_tax_code"] = _clean_tax_code(
-        _find(rf"Mã số thuế{_COLON}([\d \-]{{10,20}})", seller_part)
+        _find(rf"Mã số thuế{_COLON}([\d \-]{{10,40}})", seller_part)
     )
 
     r["buyer_name"] = _find(rf"(?:Tên đơn vị|Đơn vị mua(?: hàng)?){_COLON}([^\n]+)", buyer_part)
-    r["buyer_tax_code"] = _clean_tax_code(_find(rf"Mã số thuế{_COLON}([\d \-]{{10,20}})", buyer_part))
+    r["buyer_tax_code"] = _clean_tax_code(_find(rf"Mã số thuế{_COLON}([\d \-]{{10,40}})", buyer_part))
     r["payment_method"] = _find(rf"Hình thức thanh toán{_COLON}([^\n]*?)(?:\s+Số tài khoản.*)?$", t, re.I | re.M) or None
 
+    # ---- Tổng tiền cấp hóa đơn
     r["subtotal"] = parse_number(
         _find(rf"(?:Cộng tiền hàng(?: hóa, dịch vụ)?|Tổng tiền hàng|Thành tiền trước thuế){_COLON}{_AMOUNT}", t)
     )
-
-    rates = re.findall(rf"Thuế suất(?: GTGT)?{_COLON}(\d{{1,2}}(?:[.,]\d+)?{_SP}%|KCT|KKKNT|\\)", t, re.I)
-    rates = list(dict.fromkeys(x.replace(" ", "") for x in rates if x != "\\"))
-    r["vat_rate"] = "; ".join(rates) if rates else None
-
     tax = _find(rf"Tổng (?:cộng )?tiền thuế(?: GTGT)?{_COLON}{_AMOUNT}", t) or _find(
         rf"Tiền thuế(?: GTGT)?{_COLON}{_AMOUNT}", t
     )
     r["vat_amount"] = parse_number(tax)
-
-    r["total"] = parse_number(
-        _find(rf"Tổng (?:cộng )?(?:tiền )?thanh toán{_COLON}{_AMOUNT}", t)
-        or _find(rf"Tổng cộng{_COLON}{_AMOUNT}", t)
-    )
-
-    r["lookup_code"] = _find(rf"Mã tra cứu(?: hóa đơn)?{_COLON}([A-Za-z0-9_\-]+)", t)
-    r["tax_authority_code"] = _find(rf"Mã (?:của )?(?:cơ quan thuế|CQT){_COLON}([A-F0-9]{{20,}})", t)
+    r["total"] = parse_number(_find(rf"Tổng (?:cộng )?(?:tiền )?thanh toán{_COLON}{_AMOUNT}", t))
+    # Dòng "Tổng cộng: <trước thuế> <tiền thuế> <sau thuế>" của bảng tổng hợp thuế suất
+    m = re.search(r"^\s*Tổng cộng\s*(?:\([^)\n]*\))?\s*:?\s*(.+)$", t, re.I | re.M)
+    if m:
+        nums = _numbers_only(m.group(1))
+        if nums and len(nums) == 3:
+            r["subtotal"] = r["subtotal"] if r["subtotal"] is not None else nums[0]
+            r["vat_amount"] = r["vat_amount"] if r["vat_amount"] is not None else nums[1]
+            r["total"] = r["total"] if r["total"] is not None else nums[2]
+        elif nums and len(nums) == 1 and r["total"] is None:
+            r["total"] = nums[0]
 
     # Suy ra tiền hàng / tiền thuế khi thiếu 1 trong 3 số
     s, v, tot = r.get("subtotal"), r.get("vat_amount"), r.get("total")
@@ -170,7 +170,132 @@ def parse_text(text: str) -> dict:
         r["vat_amount"] = tot - s
     if tot is None and s is not None and v is not None:
         r["total"] = s + v
+
+    # ---- Tách theo từng mức thuế suất
+    lines = _tax_lines_from_summary(t)
+    if not lines:
+        item_lines = _tax_lines_from_items(t)
+        single_rate = _find(rf"Thuế suất(?: GTGT)?{_COLON}({_RATE})", t)
+        if len(item_lines) > 1 or (item_lines and not single_rate):
+            lines = item_lines
+        else:
+            lines = [{"vat_rate": _norm_rate(single_rate) if single_rate else None,
+                      "subtotal": r["subtotal"], "vat_amount": r["vat_amount"], "total": r["total"]}]
+    r["tax_lines"] = lines
+    rates = [ln["vat_rate"] for ln in lines if ln["vat_rate"]]
+    r["vat_rate"] = "; ".join(dict.fromkeys(rates)) or None
+
+    # Hóa đơn không có dòng tổng riêng: cộng từ các dòng thuế suất
+    if len(lines) > 1 or r["total"] is None:
+        for key in ("subtotal", "vat_amount", "total"):
+            if r.get(key) is None and all(ln[key] is not None for ln in lines):
+                r[key] = sum(ln[key] for ln in lines)
+
+    r["lookup_code"] = _find(
+        rf"Mã (?:số )?tra cứu(?: hóa đơn| HĐĐT)?(?: này)?{_SP}{_OPT_EN}{_SP}[:：]{_SP}([A-Za-z0-9_\-]{{4,}})", t)
+    r["tax_authority_code"] = _find(
+        rf"Mã (?:của )?(?:cơ quan thuế|CQT){_SP}{_OPT_EN}{_SP}[:：]{_SP}([A-Z0-9][A-Z0-9\-]{{9,}})", t)
     return r
+
+
+# ---------------------------------------------------------------- thuế suất
+
+_RATE = r"\d{1,2}(?:[.,]\d+)?\s*%|KCT|KKKNT"
+_NUM_TOKEN = re.compile(r"-?\d[\d.,]*")
+
+
+def _norm_rate(raw: str) -> str:
+    raw = raw.replace(" ", "").upper()
+    return raw.replace(",", ".")
+
+
+def _numbers_only(s: str) -> list | None:
+    """'265.000 21.200 286.200' -> [265000, 21200, 286200]; None nếu có chữ lẫn vào."""
+    toks = s.split()
+    if not toks or not all(_NUM_TOKEN.fullmatch(x) for x in toks):
+        return None
+    return [parse_number(x) for x in toks]
+
+
+# Nhãn dòng trong bảng "Tổng hợp" theo thuế suất (BKAV, MISA, VNPT, Viettel...)
+_SUMMARY_LABELS = [
+    (re.compile(rf"^\s*(?:Tổng (?:tiền )?(?:hàng )?(?:chịu )?|Cộng tiền hàng chịu )?thuế suất(?: GTGT)?\s*"
+                rf"(?P<rate>\d{{1,2}}(?:[.,]\d+)?\s*%)\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$", re.I), None),
+    (re.compile(r"^\s*Không chịu thuế(?: GTGT)?\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$", re.I), "KCT"),
+    (re.compile(r"^\s*Không kê khai(?:,| và)? (?:tính )?nộp thuế(?: GTGT)?\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$",
+                re.I), "KKKNT"),
+]
+
+
+def _tax_lines_from_summary(t: str) -> list[dict]:
+    out: dict[str, dict] = {}
+    for line in t.splitlines():
+        for pat, fixed in _SUMMARY_LABELS:
+            m = pat.match(line)
+            if not m:
+                continue
+            nums = _numbers_only(m.group("rest"))
+            if not nums or len(nums) not in (2, 3):
+                break  # dòng rỗng (mức thuế không dùng) hoặc không phải bảng tổng hợp
+            rate = fixed or _norm_rate(m.group("rate"))
+            sub, vat = nums[0], nums[1]
+            tot = nums[2] if len(nums) == 3 else sub + vat
+            if sub == 0 and vat == 0 and tot == 0:
+                break
+            out[rate] = {"vat_rate": rate, "subtotal": sub, "vat_amount": vat, "total": tot}
+            break
+    return list(out.values())
+
+
+_ITEM_ROW = re.compile(rf"\s(?P<pre>{_NUM_TOKEN.pattern})\s+(?P<rate>{_RATE})\s+(?P<vat>{_NUM_TOKEN.pattern})"
+                       rf"(?:\s+(?P<after>{_NUM_TOKEN.pattern}))?\s*$", re.I)
+
+
+def _tax_lines_from_items(t: str) -> list[dict]:
+    """Cộng dồn theo thuế suất từ từng dòng hàng: '... <trước thuế> 8% <tiền thuế> [<sau thuế>]'."""
+    agg: dict[str, dict] = {}
+    for line in t.splitlines():
+        m = _ITEM_ROW.search(line)
+        if not m:
+            continue
+        pre, vat = parse_number(m.group("pre")), parse_number(m.group("vat"))
+        after = parse_number(m.group("after")) if m.group("after") else None
+        if pre is None or vat is None:
+            continue
+        rate = _norm_rate(m.group("rate"))
+        # Kiểm tra tính hợp lý để tránh bắt nhầm dòng không phải hàng hóa
+        if after is not None and abs(pre + vat - after) > 1:
+            continue
+        if rate.endswith("%"):
+            pct = float(rate[:-1])
+            if abs(pre * pct / 100 - vat) > max(2, abs(vat) * 0.01):
+                continue
+        a = agg.setdefault(rate, {"vat_rate": rate, "subtotal": 0, "vat_amount": 0, "total": 0})
+        a["subtotal"] += pre
+        a["vat_amount"] += vat
+        a["total"] += after if after is not None else pre + vat
+    return list(agg.values())
+
+
+def expand_rows(inv: dict) -> list[dict]:
+    """1 hóa đơn -> N dòng Excel (mỗi mức thuế suất 1 dòng).
+
+    Thông tin chung (số, ngày, người bán, MST...) lặp lại; Tiền hàng, Thuế suất, Tiền thuế
+    và Tổng cộng là số của riêng mức thuế đó, nên cộng cột vẫn ra đúng tổng hóa đơn.
+    """
+    lines = inv.get("tax_lines") or []
+    if len(lines) <= 1:
+        row = dict(inv)
+        if lines and lines[0].get("vat_rate"):
+            row["vat_rate"] = lines[0]["vat_rate"]
+        return [row]
+    rows = []
+    for i, ln in enumerate(lines):
+        row = dict(inv)
+        row.update(ln)
+        row["errors"] = inv.get("errors", []) if i == 0 else []
+        rows.append(row)
+    return rows
 
 
 def _from_filename(name: str) -> dict:
@@ -187,9 +312,10 @@ def extract_text(pdf_source) -> str:
 
 
 def parse_invoice(pdf_source, file_name: str) -> dict:
-    """Trả về dict gồm mọi key trong FIELDS + 'errors' (list[str])."""
+    """Trả về dict gồm mọi key trong FIELDS + 'tax_lines' (list[dict]) + 'errors' (list[str])."""
     result = {f.key: None for f in FIELDS}
     result["file_name"] = file_name
+    result["tax_lines"] = []
     errors: list[str] = []
     try:
         text = extract_text(pdf_source)
@@ -208,5 +334,15 @@ def parse_invoice(pdf_source, file_name: str) -> dict:
     missing = [f.label for f in FIELDS if f.default and f.key != "file_name" and result.get(f.key) in (None, "")]
     if missing and text.strip():
         errors.append("Thiếu: " + ", ".join(missing))
+
+    # Đối chiếu: tổng các dòng thuế suất phải khớp tổng hóa đơn
+    lines = result["tax_lines"]
+    if len(lines) > 1:
+        for key, label in (("subtotal", "tiền hàng"), ("vat_amount", "tiền thuế"), ("total", "tổng thanh toán")):
+            inv_val = result.get(key)
+            if inv_val is not None and all(ln[key] is not None for ln in lines):
+                s = sum(ln[key] for ln in lines)
+                if abs(s - inv_val) > 1:
+                    errors.append(f"Tổng {label} các mức thuế ({s:,.0f}) lệch tổng hóa đơn ({inv_val:,.0f})")
     result["errors"] = errors
     return result

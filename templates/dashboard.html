@@ -103,11 +103,12 @@ btn.onclick = async () => {
     document.getElementById('summary').textContent = `Đọc đầy đủ ${data.ok}/${data.total} hóa đơn.`;
     document.getElementById('download').href = data.download_url;
     const t = document.getElementById('preview');
-    t.innerHTML = '<thead><tr>' + data.columns.map(c => `<th>${c.label}</th>`).join('') + '<th>Ghi chú</th></tr></thead>';
+    t.innerHTML = '<thead><tr><th>STT</th>' + data.columns.map(c => `<th>${c.label}</th>`).join('') + '<th>Ghi chú</th></tr></thead>';
     const tb = document.createElement('tbody');
     data.rows.forEach(r => {
       const tr = document.createElement('tr');
       if (r.errors.length) tr.className = 'warn';
+      const ts = document.createElement('td'); ts.textContent = r.stt; tr.appendChild(ts);
       data.columns.forEach(c => { const td = document.createElement('td'); td.textContent = fmt(r[c.key]); tr.appendChild(td); });
       const td = document.createElement('td'); td.textContent = r.errors.join('; '); tr.appendChild(td);
       tb.appendChild(tr);
@@ -119,7 +120,7 @@ btn.onclick = async () => {
     const hb = document.getElementById('history');
     hb.querySelector('tr.empty')?.remove();
     const now = new Date(), p = n => String(n).padStart(2, '0');
-    const names = data.rows.map(r => r.file_name ?? '').join(', ');
+    const names = [...new Set(data.rows.map(r => r.file_name ?? ''))].join(', ');
     const hr = document.createElement('tr');
     [`${p(now.getDate())}/${p(now.getMonth()+1)}/${now.getFullYear()} ${p(now.getHours())}:${p(now.getMinutes())}`,
      data.total, `${data.ok}/${data.total}`, names].forEach((v, i) => {

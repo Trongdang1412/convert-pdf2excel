@@ -21,7 +21,7 @@ from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
                    request, send_file, session, url_for)
 
 from excel_writer import build_workbook
-from invoice_parser import FIELDS, parse_invoice
+from invoice_parser import FIELDS, expand_rows, parse_invoice
 from models import Conversion, User, db, utcnow
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -217,7 +217,8 @@ def convert():
 
     return jsonify(
         columns=[{"key": f.key, "label": f.label} for f in FIELDS if f.key in keys],
-        rows=[{k: _json_value(r.get(k)) for k in keys} | {"errors": r.get("errors", [])} for r in rows],
+        rows=[{k: _json_value(r.get(k)) for k in keys} | {"errors": r.get("errors", []), "stt": i}
+              for i, inv in enumerate(rows, start=1) for r in expand_rows(inv)],
         ok=ok, total=len(rows),
         download_url=url_for("download", token=conv.token),
     )

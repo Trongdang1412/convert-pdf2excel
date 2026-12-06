@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from invoice_parser import FIELD_MAP
+from invoice_parser import FIELD_MAP, expand_rows
 
 
 def build_workbook(rows: list[dict], field_keys: list[str]) -> bytes:
@@ -27,8 +27,10 @@ def build_workbook(rows: list[dict], field_keys: list[str]) -> bytes:
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         c.border = border
 
-    for i, row in enumerate(rows, start=1):
-        ws.append([i] + [row.get(f.key) for f in fields] + ["; ".join(row.get("errors") or [])])
+    # Hóa đơn nhiều thuế suất -> nhiều dòng, cùng STT
+    for i, inv in enumerate(rows, start=1):
+        for row in expand_rows(inv):
+            ws.append([i] + [row.get(f.key) for f in fields] + ["; ".join(row.get("errors") or [])])
 
     last = ws.max_row
     for col_idx, f in enumerate(fields, start=2):
