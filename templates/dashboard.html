@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block body %}
+<header class="topbar">
+  <strong>Hóa đơn PDF → Excel</strong>
+  <span>{{ user }} · <a href="{{ url_for('logout') }}">Đăng xuất</a></span>
+</header>
+
+<main class="container">
+  <section class="card">
+    <h2>1. Chọn file hóa đơn PDF</h2>
+    <label id="drop" class="drop">
+      <input id="file" type="file" accept="application/pdf,.pdf" multiple hidden>
+      <span>Kéo thả file PDF vào đây hoặc <u>bấm để chọn</u> (chọn được nhiều file)</span>
+    </label>
+    <ul id="filelist" class="filelist"></ul>
+    <button id="clear" class="btn" type="button" hidden>Xóa danh sách</button>
+  </section>
+
+  <section class="card">
+    <h2>2. Chọn trường cần xuất</h2>
+    <div class="fields">
+      {% for f in fields %}
+      <label class="chk"><input type="checkbox" name="fields" value="{{ f.key }}" {% if f.default %}checked{% endif %}> {{ f.label }}</label>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>3. Chuyển đổi</h2>
+    <button id="convert" class="btn primary" type="button" disabled>Convert</button>
+    <span id="status" class="muted"></span>
+    <div id="result" hidden>
+      <p><strong id="summary"></strong> <a id="download" class="btn primary" href="#">Tải file Excel</a></p>
+      <div class="table-wrap"><table id="preview"></table></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Lịch sử chuyển đổi <span class="muted small">(file Excel được giữ {{ keep_days }} ngày)</span></h2>
+    <div class="table-wrap">
+      <table class="history">
+        <thead><tr><th>Thời gian</th><th>Số file</th><th>Đọc đủ</th><th>Danh sách file</th><th>Excel</th></tr></thead>
+        <tbody id="history">
+          {% for h in history %}
+          <tr>
+            <td>{{ h.created_at|vn_time }}</td>
+            <td>{{ h.file_count }}</td>
+            <td>{{ h.ok_count }}/{{ h.file_count }}</td>
+            <td class="names" title="{{ h.file_names }}">{{ h.file_names.replace('\n', ', ') }}</td>
+            <td>{% if h.has_file %}<a href="{{ url_for('download', token=h.token) }}">Tải</a>{% else %}<span class="muted">Hết hạn</span>{% endif %}</td>
+          </tr>
+          {% else %}
+          <tr class="empty"><td colspan="5" class="muted">Chưa có lần chuyển đổi nào</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const fileInput = document.getElementById('file'), drop = document.getElementById('drop');
+const list = document.getElementById('filelist'), btn = document.getElementById('convert');
+const clearBtn = document.getElementById('clear'), statusEl = document.getElementById('status');
+let files = [];
+
+function render() {
+  list.innerHTML = '';
+  files.forEach((f, i) => {
+    const li = document.createElement('li');
+    li.textContent = `${f.name} (${(f.size/1024).toFixed(0)} KB)`;
+    const x = document.createElement('button'); x.textContent = '×'; x.className = 'x';
+    x.onclick = () => { files.splice(i, 1); render(); };
+    li.appendChild(x); list.appendChild(li);
+  });
+  btn.disabled = !files.length; clearBtn.hidden = !files.length;
+}
+function add(fl) {
+  for (const f of fl) {
+    if (!f.name.toLowerCase().endsWith('.pdf')) continue;
+    if (!files.some(g => g.name === f.name && g.size === f.size)) files.push(f);
+  }
+  render();
+}
+fileInput.onchange = e => { add(e.target.files); fileInput.value = ''; };
+['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => add(e.dataTransfer.files));
+clearBtn.onclick = () => { files = []; render(); };
+
+const fmt = v => typeof v === 'number' ? v.toLocaleString('vi-VN') : (v ?? '');
+
+btn.onclick = async () => {
+  const fd = new FormData();
+  files.forEach(f => fd.append('files', f));
+  document.querySelectorAll('input[name=fields]:checked').forEach(c => fd.append('fields', c.value));
+  btn.disabled = true; statusEl.textContent = `Đang xử lý ${files.length} file…`;
+  try {
+    const res = await fetch('{{ url_for("convert") }}', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    statusEl.textContent = '';
+    document.getElementById('summary').textContent = `Đọc đầy đủ ${data.ok}/${data.total} hóa đơn.`;
+    document.getElementById('download').href = data.download_url;
+    const t = document.getElementById('preview');
+    t.innerHTML = '<thead><tr>' + data.columns.map(c => `<th>${c.label}</th>`).join('') + '<th>Ghi chú</th></tr></thead>';
+    const tb = document.createElement('tbody');
+    data.rows.forEach(r => {
+      const tr = document.createElement('tr');
+      if (r.errors.length) tr.className = 'warn';
+      data.columns.forEach(c => { const td = document.createElement('td'); td.textContent = fmt(r[c.key]); tr.appendChild(td); });
+      const td = document.createElement('td'); td.textContent = r.errors.join('; '); tr.appendChild(td);
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb);
+    document.getElementById('result').hidden = false;
+
+    // Thêm dòng mới vào đầu bảng lịch sử
+    const hb = document.getElementById('history');
+    hb.querySelector('tr.empty')?.remove();
+    const now = new Date(), p = n => String(n).padStart(2, '0');
+    const names = data.rows.map(r => r.file_name ?? '').join(', ');
+    const hr = document.createElement('tr');
+    [`${p(now.getDate())}/${p(now.getMonth()+1)}/${now.getFullYear()} ${p(now.getHours())}:${p(now.getMinutes())}`,
+     data.total, `${data.ok}/${data.total}`, names].forEach((v, i) => {
+      const td = document.createElement('td'); td.textContent = v; if (i === 3) { td.className = 'names'; td.title = names; } hr.appendChild(td);
+    });
+    const tdl = document.createElement('td'), a = document.createElement('a');
+    a.href = data.download_url; a.textContent = 'Tải'; tdl.appendChild(a); hr.appendChild(tdl);
+    hb.prepend(hr);
+  } catch (err) {
+    statusEl.textContent = 'Lỗi: ' + err.message;
+    if (String(err.message).includes('hết hạn')) location.href = '{{ url_for("login") }}';
+  } finally { btn.disabled = !files.length; }
+};
+</script>
+{% endblock %}
