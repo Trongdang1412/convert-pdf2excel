@@ -39,7 +39,7 @@
     <h2>Lịch sử chuyển đổi <span class="muted small">(file Excel được giữ {{ keep_days }} ngày)</span></h2>
     <div class="table-wrap">
       <table class="history">
-        <thead><tr><th>Thời gian</th><th>Số file</th><th>Đọc đủ</th><th>Danh sách file</th><th>Excel</th></tr></thead>
+        <thead><tr><th>Thời gian</th><th>Số file</th><th>Đọc đủ</th><th>Danh sách file</th><th class="actions-h">Hành động</th></tr></thead>
         <tbody id="history">
           {% for h in history %}
           <tr>
@@ -47,7 +47,10 @@
             <td>{{ h.file_count }}</td>
             <td>{{ h.ok_count }}/{{ h.file_count }}</td>
             <td class="names" title="{{ h.file_names }}">{{ h.file_names.replace('\n', ', ') }}</td>
-            <td>{% if h.has_file %}<a href="{{ url_for('download', token=h.token) }}">Tải</a>{% else %}<span class="muted">Hết hạn</span>{% endif %}</td>
+            <td class="actions">
+              {% if h.has_file %}<a class="btn-dl" href="{{ url_for('download', token=h.token) }}">Tải xuống</a>{% else %}<span class="btn-dl expired" title="File Excel đã quá hạn lưu trữ">Hết hạn</span>{% endif %}
+              <button type="button" class="btn-del" data-token="{{ h.token }}" title="Xóa lần chuyển đổi này">Xóa file</button>
+            </td>
           </tr>
           {% else %}
           <tr class="empty"><td colspan="5" class="muted">Chưa có lần chuyển đổi nào</td></tr>
@@ -88,6 +91,28 @@ fileInput.onchange = e => { add(e.target.files); fileInput.value = ''; };
 drop.addEventListener('drop', e => add(e.dataTransfer.files));
 clearBtn.onclick = () => { files = []; render(); };
 
+// Xóa 1 dòng lịch sử
+document.getElementById('history').addEventListener('click', async e => {
+  const b = e.target.closest('.btn-del');
+  if (!b) return;
+  const tr = b.closest('tr');
+  const when = tr.cells[0].textContent.trim();
+  if (!confirm(`Xóa lần chuyển đổi lúc ${when}?\nFile Excel đi kèm cũng bị xóa và không khôi phục được.`)) return;
+  b.disabled = true; b.textContent = 'Đang xóa…';
+  try {
+    const res = await fetch(`/api/conversions/${encodeURIComponent(b.dataset.token)}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) { location.href = '{{ url_for("login") }}'; return; }
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    tr.remove();
+    const hb = document.getElementById('history');
+    if (!hb.querySelector('tr')) hb.innerHTML = '<tr class="empty"><td colspan="5" class="muted">Chưa có lần chuyển đổi nào</td></tr>';
+  } catch (err) {
+    alert('Không xóa được: ' + err.message);
+    b.disabled = false; b.textContent = 'Xóa file';
+  }
+});
+
 const fmt = v => typeof v === 'number' ? v.toLocaleString('vi-VN') : (v ?? '');
 
 btn.onclick = async () => {
@@ -126,8 +151,12 @@ btn.onclick = async () => {
      data.total, `${data.ok}/${data.total}`, names].forEach((v, i) => {
       const td = document.createElement('td'); td.textContent = v; if (i === 3) { td.className = 'names'; td.title = names; } hr.appendChild(td);
     });
-    const tdl = document.createElement('td'), a = document.createElement('a');
-    a.href = data.download_url; a.textContent = 'Tải'; tdl.appendChild(a); hr.appendChild(tdl);
+    const tda = document.createElement('td'), a = document.createElement('a'), del = document.createElement('button');
+    tda.className = 'actions';
+    a.className = 'btn-dl'; a.href = data.download_url; a.textContent = 'Tải xuống';
+    del.type = 'button'; del.className = 'btn-del'; del.textContent = 'Xóa file';
+    del.title = 'Xóa lần chuyển đổi này'; del.dataset.token = data.download_url.split('/').pop();
+    tda.append(a, ' ', del); hr.appendChild(tda);
     hb.prepend(hr);
   } catch (err) {
     statusEl.textContent = 'Lỗi: ' + err.message;

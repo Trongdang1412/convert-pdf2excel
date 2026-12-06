@@ -54,3 +54,11 @@ tr.warn td { background:var(--warn); }
 @media (max-width:420px) { .login-card { padding:28px 20px 22px; } }
 .small { font-size:13px; font-weight:400; }
 table.history td.names { max-width:420px; overflow:hidden; text-overflow:ellipsis; }
+.btn-del { border:1px solid #f3c2d3; background:#fff; color:#c2185b; border-radius:6px; padding:3px 10px; font-size:13px; cursor:pointer; }
+.btn-del:hover { background:#fde7ef; border-color:#e8548c; }
+.btn-del:disabled { opacity:.6; cursor:wait; }
+th.actions-h { text-align:center; }
+td.actions { white-space:nowrap; text-align:center; }
+.btn-dl { display:inline-block; border:1px solid #e8548c; background:#e8548c; color:#fff; border-radius:6px; padding:3px 10px; font-size:13px; text-decoration:none; margin-right:4px; }
+.btn-dl:hover { background:#d63f78; border-color:#d63f78; }
+.btn-dl.expired { background:#f4f4f6; border-color:#e2e2e6; color:#9a9aa3; cursor:default; }

@@ -236,6 +236,18 @@ def download(token):
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+@app.delete("/api/conversions/<token>")
+@login_required
+def delete_conversion(token):
+    """Xóa 1 dòng lịch sử (kèm file Excel). Chỉ chủ sở hữu hoặc admin."""
+    conv = Conversion.query.filter_by(token=token).first()
+    if not conv or (conv.user_id != g.user.id and not g.user.is_admin):
+        return jsonify(error="Không tìm thấy lần chuyển đổi này"), 404
+    db.session.delete(conv)
+    db.session.commit()
+    return jsonify(ok=True)
+
+
 @app.get("/healthz")
 def healthz():
     db.session.execute(db.text("SELECT 1"))
