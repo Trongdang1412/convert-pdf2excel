@@ -54,6 +54,8 @@ _COLON = rf"{_SP}{_OPT_EN}{_SP}[:：]?{_SP}"
 def _norm(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
     text = text.replace(" ", " ")
+    # Gạch nối mềm / gạch không ngắt (M-Invoice dùng trong MST, mã CQT) -> "-"
+    text = re.sub("[\u00ad\u2010\u2011]", "-", text)
     return re.sub(r"[ \t]+", " ", text)
 
 
@@ -145,7 +147,9 @@ def parse_text(text: str) -> dict:
 
     r["buyer_name"] = _find(rf"(?:Tên đơn vị|Đơn vị mua(?: hàng)?){_COLON}([^\n]+)", buyer_part)
     r["buyer_tax_code"] = _clean_tax_code(_find(rf"Mã số thuế{_COLON}([\d \-]{{10,40}})", buyer_part))
-    r["payment_method"] = _find(rf"Hình thức thanh toán{_COLON}([^\n]*?)(?:\s+Số tài khoản.*)?$", t, re.I | re.M) or None
+    r["payment_method"] = _find(
+        rf"Hình thức thanh toán{_COLON}([^\n]*?)(?:\s+(?:Số tài khoản|Mã đơn vị|Đồng tiền|Loại tiền)\b.*)?$",
+        t, re.I | re.M) or None
 
     # ---- Tổng tiền cấp hóa đơn
     r["subtotal"] = parse_number(
@@ -156,15 +160,14 @@ def parse_text(text: str) -> dict:
     )
     r["vat_amount"] = parse_number(tax)
     r["total"] = parse_number(_find(rf"Tổng (?:cộng )?(?:tiền )?thanh toán{_COLON}{_AMOUNT}", t))
-    # Dòng "Tổng cộng: <trước thuế> <tiền thuế> <sau thuế>" của bảng tổng hợp thuế suất
-    m = re.search(r"^\s*Tổng cộng\s*(?:\([^)\n]*\))?\s*:?\s*(.+)$", t, re.I | re.M)
-    if m:
+    # Dòng "Tổng cộng [tiền thanh toán]: <trước thuế> <tiền thuế> <sau thuế>" của bảng tổng hợp.
+    # Có đủ 3 số thì tin dòng này hơn (nhãn "thanh toán" ở trên có thể đã bắt nhầm số đầu tiên).
+    for m in re.finditer(r"^\s*Tổng cộng(?: tiền thanh toán)?\s*(?:\([^)\n]*\))?\s*:?\s*(.+)$", t, re.I | re.M):
         nums = _numbers_only(m.group(1))
         if nums and len(nums) == 3:
-            r["subtotal"] = r["subtotal"] if r["subtotal"] is not None else nums[0]
-            r["vat_amount"] = r["vat_amount"] if r["vat_amount"] is not None else nums[1]
-            r["total"] = r["total"] if r["total"] is not None else nums[2]
-        elif nums and len(nums) == 1 and r["total"] is None:
+            r["subtotal"], r["vat_amount"], r["total"] = nums
+            break
+        if nums and len(nums) == 1 and r["total"] is None:
             r["total"] = nums[0]
 
     # Suy ra tiền hàng / tiền thuế khi thiếu 1 trong 3 số
@@ -226,8 +229,9 @@ def _numbers_only(s: str) -> list | None:
 
 # Nhãn dòng trong bảng "Tổng hợp" theo thuế suất (BKAV, MISA, VNPT, Viettel...)
 _SUMMARY_LABELS = [
+    # vd "Thuế suất 8%: ...", "Tổng tiền chịu thuế suất (Total amount): 8% ..." (M-Invoice)
     (re.compile(rf"^\s*(?:Tổng (?:tiền )?(?:hàng )?(?:chịu )?|Cộng tiền hàng chịu )?thuế suất(?: GTGT)?\s*"
-                rf"(?P<rate>\d{{1,2}}(?:[.,]\d+)?\s*%)\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$", re.I), None),
+                rf"(?:\([^)\n]*\))?\s*:?\s*(?P<rate>\d{{1,2}}(?:[.,]\d+)?\s*%)\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$", re.I), None),
     (re.compile(r"^\s*Không chịu thuế(?: GTGT)?\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$", re.I), "KCT"),
     (re.compile(r"^\s*Không kê khai(?:,| và)? (?:tính )?nộp thuế(?: GTGT)?\s*(?:\([^)\n]*\))?\s*:?\s*(?P<rest>.*)$",
                 re.I), "KKKNT"),
@@ -402,7 +406,16 @@ def _from_filename(name: str) -> dict:
 
 def extract_text(pdf_source) -> str:
     with pdfplumber.open(pdf_source) as pdf:
-        return "\n".join((p.extract_text() or "") for p in pdf.pages)
+        texts = [p.extract_text() or "" for p in pdf.pages]
+    # Một số phần mềm (M-Invoice) nhúng toàn bộ chữ của hóa đơn vào mọi trang -> bỏ trang trùng
+    seen, out = set(), []
+    for tx in texts:
+        key = tx.strip()
+        if key and key in seen:
+            continue
+        seen.add(key)
+        out.append(tx)
+    return "\n".join(out)
 
 
 def parse_invoice(pdf_source, file_name: str) -> dict:
