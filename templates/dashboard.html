@@ -1,5 +1,10 @@
 {% extends "base.html" %}
 {% block body %}
+{% set SVG = 'width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"' %}
+{% set ICON_GEAR %}<svg {{ SVG|safe }}><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>{% endset %}
+{% set ICON_DL %}<svg {{ SVG|safe }}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>{% endset %}
+{% set ICON_DEL %}<svg {{ SVG|safe }}><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>{% endset %}
+{% set ICON_EXPIRED %}<svg {{ SVG|safe }}><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>{% endset %}
 <header class="topbar">
   <strong>Hóa đơn PDF → Excel</strong>
   <span>{{ user }} · <a href="{{ url_for('logout') }}">Đăng xuất</a></span>
@@ -39,7 +44,7 @@
     <h2>Lịch sử chuyển đổi <span class="muted small">(file Excel được giữ {{ keep_days }} ngày)</span></h2>
     <div class="table-wrap">
       <table class="history">
-        <thead><tr><th>Thời gian</th><th>Số file</th><th>Đọc đủ</th><th>Danh sách file</th><th class="actions-h">Hành động</th></tr></thead>
+        <thead><tr><th>Thời gian</th><th>Số file</th><th>Đọc đủ</th><th>Danh sách file</th><th class="actions-h" title="Hành động" aria-label="Hành động">{{ ICON_GEAR }}</th></tr></thead>
         <tbody id="history">
           {% for h in history %}
           <tr>
@@ -48,8 +53,8 @@
             <td>{{ h.ok_count }}/{{ h.file_count }}</td>
             <td class="names" title="{{ h.file_names }}">{{ h.file_names.replace('\n', ', ') }}</td>
             <td class="actions">
-              {% if h.has_file %}<a class="btn-dl" href="{{ url_for('download', token=h.token) }}">Tải xuống</a>{% else %}<span class="btn-dl expired" title="File Excel đã quá hạn lưu trữ">Hết hạn</span>{% endif %}
-              <button type="button" class="btn-del" data-token="{{ h.token }}" title="Xóa lần chuyển đổi này">Xóa file</button>
+              {% if h.has_file %}<a class="icon-btn btn-dl" href="{{ url_for('download', token=h.token) }}" title="Tải xuống file Excel" aria-label="Tải xuống">{{ ICON_DL }}</a>{% else %}<span class="icon-btn btn-dl expired" title="File Excel đã hết hạn lưu trữ" aria-label="Hết hạn">{{ ICON_EXPIRED }}</span>{% endif %}
+              <button type="button" class="icon-btn btn-del" data-token="{{ h.token }}" title="Xóa file" aria-label="Xóa file">{{ ICON_DEL }}</button>
             </td>
           </tr>
           {% else %}
@@ -62,6 +67,7 @@
 </main>
 
 <script>
+const ICON_DL = {{ ICON_DL|string|tojson }}, ICON_DEL = {{ ICON_DEL|string|tojson }};
 const fileInput = document.getElementById('file'), drop = document.getElementById('drop');
 const list = document.getElementById('filelist'), btn = document.getElementById('convert');
 const clearBtn = document.getElementById('clear'), statusEl = document.getElementById('status');
@@ -98,7 +104,7 @@ document.getElementById('history').addEventListener('click', async e => {
   const tr = b.closest('tr');
   const when = tr.cells[0].textContent.trim();
   if (!confirm(`Xóa lần chuyển đổi lúc ${when}?\nFile Excel đi kèm cũng bị xóa và không khôi phục được.`)) return;
-  b.disabled = true; b.textContent = 'Đang xóa…';
+  b.disabled = true; b.classList.add('busy');
   try {
     const res = await fetch(`/api/conversions/${encodeURIComponent(b.dataset.token)}`, { method: 'DELETE' });
     const data = await res.json().catch(() => ({}));
@@ -109,7 +115,7 @@ document.getElementById('history').addEventListener('click', async e => {
     if (!hb.querySelector('tr')) hb.innerHTML = '<tr class="empty"><td colspan="5" class="muted">Chưa có lần chuyển đổi nào</td></tr>';
   } catch (err) {
     alert('Không xóa được: ' + err.message);
-    b.disabled = false; b.textContent = 'Xóa file';
+    b.disabled = false; b.classList.remove('busy');
   }
 });
 
@@ -153,9 +159,10 @@ btn.onclick = async () => {
     });
     const tda = document.createElement('td'), a = document.createElement('a'), del = document.createElement('button');
     tda.className = 'actions';
-    a.className = 'btn-dl'; a.href = data.download_url; a.textContent = 'Tải xuống';
-    del.type = 'button'; del.className = 'btn-del'; del.textContent = 'Xóa file';
-    del.title = 'Xóa lần chuyển đổi này'; del.dataset.token = data.download_url.split('/').pop();
+    a.className = 'icon-btn btn-dl'; a.href = data.download_url; a.innerHTML = ICON_DL;
+    a.title = 'Tải xuống file Excel'; a.setAttribute('aria-label', 'Tải xuống');
+    del.type = 'button'; del.className = 'icon-btn btn-del'; del.innerHTML = ICON_DEL;
+    del.title = 'Xóa file'; del.setAttribute('aria-label', 'Xóa file'); del.dataset.token = data.download_url.split('/').pop();
     tda.append(a, ' ', del); hr.appendChild(tda);
     hb.prepend(hr);
   } catch (err) {
