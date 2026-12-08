@@ -89,7 +89,7 @@ def parse_number(raw: str | None) -> float | None:
     return int(v) if v.is_integer() else v
 
 
-_AMOUNT = r"(-?\d[\d.,]*)"
+_AMOUNT = r"(-?\d[\d.,]*)(?![\d.,]*\s*%)"
 
 
 def _clean_tax_code(raw: str | None) -> str | None:
@@ -98,6 +98,43 @@ def _clean_tax_code(raw: str | None) -> str | None:
     raw = re.sub(r"\s+", "", raw)
     m = re.match(r"(\d{10}(?:-\d{3})?|\d{12,13})", raw)
     return m.group(1) if m else raw or None
+
+
+# Nhãn MST: "Mã số thuế", "MST", "Tax code" (kể cả dạng "Mã số thuế(Tax code)" và chữ số cách nhau)
+_MST_PAT = rf"(?:Mã số thuế|\bMST\b|\bTax code\b){_COLON}(\d[\d \-]{{9,40}})"
+# Dòng chân trang của nhà cung cấp phần mềm HĐĐT (có MST riêng, không phải người bán/mua)
+_PROVIDER_LINE = re.compile(r"^.*(?:cung cấp (?:giải pháp|dịch vụ)|Phát triển bởi|Xuất bởi|phần mềm).*$\n?",
+                            re.I | re.M)
+
+
+def _drop_provider_lines(s: str) -> str:
+    return _PROVIDER_LINE.sub("", s)
+
+
+def _number_on_nearby_line(t: str) -> str | None:
+    """Mẫu VNPT: nhãn 'Số (No.) :' đứng cuối dòng, con số in ở dòng riêng phía trên/dưới."""
+    lines = t.splitlines()
+    for i, line in enumerate(lines):
+        if not re.search(rf"(?<![A-Za-zÀ-ỹ])Số{_SP}(?:hóa đơn|HĐ)?{_SP}{_OPT_EN}{_SP}[:：]{_SP}$", line, re.I):
+            continue
+        for j in (i - 1, i + 1, i - 2, i + 2):
+            if 0 <= j < len(lines) and re.fullmatch(r"\s*\d{1,10}\s*", lines[j]):
+                return lines[j].strip()
+    return None
+
+
+def _pre_vat_total(nums: list | None) -> tuple | None:
+    """Lấy (trước thuế, tiền thuế, sau thuế) từ dãy số của dòng tổng.
+
+    3 số: trước thuế, thuế, sau thuế. 5 số (máy tính tiền): tổng tiền hàng, chiết khấu,
+    trước thuế, thuế, sau thuế -> lấy 3 số cuối. Chỉ nhận khi trước thuế + thuế = sau thuế.
+    """
+    if not nums or len(nums) not in (3, 5):
+        return None
+    pre, vat, tot = nums[-3:]
+    if None in (pre, vat, tot) or abs(pre + vat - tot) > 1:
+        return None
+    return pre, vat, tot
 
 
 # ---------------------------------------------------------------- parsing
@@ -110,6 +147,8 @@ def parse_text(text: str) -> dict:
     r["symbol"] = _find(rf"Ký{_SP}hiệu{_COLON}([A-Z0-9/]{{4,}})", t)
     # Bắt buộc có dấu ":" để không nhầm "Số 13 đường ..." trong địa chỉ
     r["number"] = _find(rf"(?<![A-Za-zÀ-ỹ])Số{_SP}(?:hóa đơn|HĐ)?{_SP}{_OPT_EN}{_SP}[:：]{_SP}(\d{{1,10}})\b", t)
+    if not r["number"]:
+        r["number"] = _number_on_nearby_line(t)
 
     m = re.search(
         rf"Ngày{_SP}{_OPT_EN}{_SP}(\d{{1,2}}){_SP}tháng{_SP}{_OPT_EN}{_SP}(\d{{1,2}})"
@@ -124,14 +163,16 @@ def parse_text(text: str) -> dict:
             r["date"] = None
 
     # Tách khối người bán / người mua để không nhầm MST
+    # (bỏ qua dòng chữ ký "Người mua hàng (Buyer)   Người bán hàng (Seller)")
     buyer_start = re.search(
-        r"(Họ tên người mua|Người mua hàng\s*[:(]|Tên đơn vị|Đơn vị mua)", t, re.IGNORECASE
+        r"(Họ tên người mua|Người mua hàng\s*[:(](?![^\n]*(?:Người|Đơn vị) bán)|Tên đơn vị|Đơn vị mua)",
+        t, re.IGNORECASE
     )
-    seller_part = t[: buyer_start.start()] if buyer_start else t
+    seller_part = _drop_provider_lines(t[: buyer_start.start()] if buyer_start else t)
     buyer_part = t[buyer_start.start():] if buyer_start else ""
 
     r["seller_name"] = _find(
-        rf"(?:Đơn vị bán(?: hàng)?|Tên người bán|Người bán(?: hàng)?){_COLON}([^\n]+)", seller_part
+        rf"(?:Đơn vị bán(?: hàng)?|Tên người bán|Người bán(?: hàng)?){_COLON}(?!hàng\b)([^\s(][^\n]*)", seller_part
     )
     if not r["seller_name"]:
         # Nhiều mẫu in tên công ty ở dòng đầu, không có nhãn
@@ -139,14 +180,14 @@ def parse_text(text: str) -> dict:
     # Ưu tiên MST nằm ngay sau nhãn "Đơn vị bán hàng" (vd chi nhánh -003), sau đó MST đầu tiên
     seller_label = re.search(r"(?:Đơn vị bán(?: hàng)?|Tên người bán|Người bán(?: hàng)?)\s*(?:\([^)\n]*\))?\s*:",
                              seller_part, re.I)
-    mst_pat = rf"Mã số thuế{_COLON}([\d \-]{{10,40}})"
+    mst_pat = _MST_PAT
     r["seller_tax_code"] = _clean_tax_code(
         (_find(mst_pat, seller_part[seller_label.end():]) if seller_label else None)
         or _find(mst_pat, seller_part)
     )
 
     r["buyer_name"] = _find(rf"(?:Tên đơn vị|Đơn vị mua(?: hàng)?){_COLON}([^\n]+)", buyer_part)
-    r["buyer_tax_code"] = _clean_tax_code(_find(rf"Mã số thuế{_COLON}([\d \-]{{10,40}})", buyer_part))
+    r["buyer_tax_code"] = _clean_tax_code(_find(_MST_PAT, _drop_provider_lines(buyer_part)))
     r["payment_method"] = _find(
         rf"Hình thức thanh toán{_COLON}([^\n]*?)(?:\s+(?:Số tài khoản|Mã đơn vị|Đồng tiền|Loại tiền)\b.*)?$",
         t, re.I | re.M) or None
@@ -162,12 +203,14 @@ def parse_text(text: str) -> dict:
     r["total"] = parse_number(_find(rf"Tổng (?:cộng )?(?:tiền )?thanh toán{_COLON}{_AMOUNT}", t))
     # Dòng "Tổng cộng [tiền thanh toán]: <trước thuế> <tiền thuế> <sau thuế>" của bảng tổng hợp.
     # Có đủ 3 số thì tin dòng này hơn (nhãn "thanh toán" ở trên có thể đã bắt nhầm số đầu tiên).
-    for m in re.finditer(r"^\s*Tổng cộng(?: tiền thanh toán)?\s*(?:\([^)\n]*\))?\s*:?\s*(.+)$", t, re.I | re.M):
+    for m in re.finditer(r"^\s*(?:Tổng cộng(?: tiền thanh toán)?|Cộng tiền hàng(?: hóa, dịch vụ)?)\s*"
+                         r"(?:\([^)\n]*\))?\s*:?\s*(.+)$", t, re.I | re.M):
         nums = _numbers_only(m.group(1))
-        if nums and len(nums) == 3:
-            r["subtotal"], r["vat_amount"], r["total"] = nums
+        trio = _pre_vat_total(nums)
+        if trio:
+            r["subtotal"], r["vat_amount"], r["total"] = trio
             break
-        if nums and len(nums) == 1 and r["total"] is None:
+        if nums and len(nums) == 1 and r["total"] is None and m.group(0).lstrip()[:4].lower() == "tổng":
             r["total"] = nums[0]
 
     # Suy ra tiền hàng / tiền thuế khi thiếu 1 trong 3 số
@@ -245,12 +288,20 @@ def _tax_lines_from_summary(t: str) -> list[dict]:
             m = pat.match(line)
             if not m:
                 continue
-            nums = _numbers_only(m.group("rest"))
-            if not nums or len(nums) not in (2, 3):
+            rest = m.group("rest")
+            # vd "...8%(Amount at 8% VAT) 8% 967.002 ..." hoặc "... KCT ..." lặp lại nhãn mức thuế
+            rest = re.sub(rf"^\s*(?:{_RATE})\s+", "", rest, flags=re.I)
+            nums = _numbers_only(rest)
+            if not nums or len(nums) not in (2, 3, 5):
                 break  # dòng rỗng (mức thuế không dùng) hoặc không phải bảng tổng hợp
             rate = fixed or _norm_rate(m.group("rate"))
-            sub, vat = nums[0], nums[1]
-            tot = nums[2] if len(nums) == 3 else sub + vat
+            if len(nums) == 2:
+                sub, vat = nums
+                tot = sub + vat
+            elif trio := _pre_vat_total(nums):
+                sub, vat, tot = trio
+            else:
+                break
             if sub == 0 and vat == 0 and tot == 0:
                 break
             out[rate] = {"vat_rate": rate, "subtotal": sub, "vat_amount": vat, "total": tot}
